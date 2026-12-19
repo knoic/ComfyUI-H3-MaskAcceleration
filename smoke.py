@@ -67,7 +67,9 @@ with torch.inference_mode():
 
 import comfy.model_prefetch as prefetch
 from comfy.patcher_extension import WrappersMP, WrapperExecutor
-wrappers=auto.get_all_wrappers(WrappersMP.APPLY_MODEL)
+assert not auto.get_all_wrappers(WrappersMP.APPLY_MODEL)
+legacy=node.patch(model,compiler_mode="compatibility")[0]
+wrappers=legacy.get_all_wrappers(WrappersMP.APPLY_MODEL)
 assert len(wrappers)==1
 def check(fail):
     assert not prefetch.malloc_graph_enabled(torch.device("cuda"))
@@ -113,5 +115,32 @@ with torch.inference_mode():
     net([x,torch.zeros(1)],torch.ones(1),None,o,denoise_mask=m)
     print("gradient blocks",sizes)
     assert sizes[0]==sizes[-1]==136 and sizes[1]==sizes[2]==sizes[3]<136
-del auto,p,model,new
+from contextlib import contextmanager
+from unittest.mock import patch as mock_patch
+events=[]
+@contextmanager
+def boundary():
+    events.append("pause")
+    try:
+        yield
+    finally:
+        events.append("resume")
+with mock_patch.object(prefetch,"pause_malloc_graph",boundary):
+    scoped=patch()
+hooks=[b.register_forward_pre_hook(lambda *a: events.append("block")) for b in net.blocks]
+with torch.inference_mode():
+    opts=scoped.model_options["transformer_options"]
+    opts.update(sample_sigmas=torch.tensor([1.,.5,0.]),sigmas=torch.tensor([1.]))
+    a=net._run_blocks(x.clone(),emb,mods,layout,opts)
+    assert events==["block","pause","resume","block","block","block","pause","resume","block"],events
+    events.clear()
+    opts["sigmas"]=torch.tensor([.5])
+    net._run_blocks(x.clone(),emb,mods,layout,opts)
+    assert events==["block"]*5
+    compat=node.patch(model,mask,True,.5,0,20,80,1,False,fade_tokens=0,per_frame_mask=False,compiler_mode="compatibility")[0]
+    b=net._run_blocks(x.clone(),emb,mods,layout,compat.model_options["transformer_options"])
+    assert torch.equal(a,b)
+for hook in hooks:
+    hook.remove()
+del auto,p,model,new,legacy,scoped,compat
 print("PASS")

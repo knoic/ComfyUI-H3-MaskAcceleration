@@ -1,5 +1,7 @@
 """Target-only token routing for ComfyUI's native MiniMax H3."""
 import logging
+from contextlib import nullcontext
+import comfy.model_prefetch as prefetch
 from threading import RLock
 from functools import lru_cache
 
@@ -132,12 +134,14 @@ class H3MaskAcceleration:
             "fade_curve": (["cosine", "linear"],),
             "temporal_radius": ("INT", {"default": 1, "min": 0, "max": 8}),
             "per_frame_mask": ("BOOLEAN", {"default": True}),
+            "compiler_mode": (["scoped", "compatibility"],),
             "mask": ("MASK", {"tooltip": "留空自动读取采样遮罩。接线时以手动遮罩为准。"}),
         }}
 
     def patch(self, model, mask=None, enabled=True, background_keep=.25, margin_tokens=1,
               start_percent=10, end_percent=90, full_last_steps=1, invert_mask=False,
-              fade_tokens=5, fade_curve="cosine", temporal_radius=1, per_frame_mask=True):
+              fade_tokens=5, fade_curve="cosine", temporal_radius=1, per_frame_mask=True,
+              compiler_mode="scoped"):
         settings = (fade_tokens, fade_curve, temporal_radius, per_frame_mask)
         if not enabled or background_keep >= 1:
             return (model,)
@@ -167,11 +171,17 @@ class H3MaskAcceleration:
                          total if ids is None else len(ids), total, first, end)
             return ids
 
+        # Persistent gather buffers cross AIMDO block boundaries. Allocate
+        # them outside the recorder, but let native blocks record normally.
+        pause = getattr(prefetch, "pause_malloc_graph", None)
+        legacy = compiler_mode == "compatibility" or not callable(pause)
+        boundary = nullcontext if legacy else pause
         key = "_h3_mask_route"
         def route(args, extra):
             opts = args["transformer_options"]
             i = opts["block_index"]
             original = extra["original_block"]
+            x = args["img"]
             if i == first:
                 opts.pop(key, None)
                 patches = opts["patches_replace"]["dit"]
@@ -184,29 +194,32 @@ class H3MaskAcceleration:
                     cutoff = schedule[max(0, len(schedule) - 1 - full_last_steps)]
                     if float(sigma.min()) <= float(cutoff) + 1e-6:
                         return original(args)
-                dims = args["layout"].signature[1:4]
-                if mask is None:
-                    ids = auto_selection(opts.get("_h3_auto_mask"), *dims, margin_tokens,
-                                         background_keep, invert_mask, *settings)
-                    if ids is None:
-                        logging.info("H3 Mask Acceleration: no usable sampler mask, full computation")
+                with boundary():
+                    dims = args["layout"].signature[1:4]
+                    if mask is None:
+                        ids = auto_selection(opts.get("_h3_auto_mask"), *dims, margin_tokens,
+                                             background_keep, invert_mask, *settings)
+                        if ids is None:
+                            logging.info("H3 Mask Acceleration: no usable sampler mask, full computation")
+                        else:
+                            logging.info("H3 Mask Acceleration: auto mask, target tokens %d/%d",
+                                         len(ids), dims[0] * dims[1] * dims[2] // 4)
                     else:
-                        logging.info("H3 Mask Acceleration: auto mask, target tokens %d/%d",
-                                     len(ids), dims[0] * dims[1] * dims[2] // 4)
-                else:
-                    ids = indices(*dims)
-                if ids is not None:
-                    opts[key] = compact(args, ids.to(args["img"].device))
+                        ids = indices(*dims)
+                    if ids is not None:
+                        full, idx, mods, rope = compact(args, ids.to(args["img"].device))
+                        x = full.index_select(0, idx)
+                        opts[key] = full, idx, mods, rope
             if key not in opts:
                 return original(args)
             full, idx, mods, rope = opts[key]
-            x = full.index_select(0, idx) if i == first else args["img"]
             try:
                 result = original(dict(args, img=x, mod_segments=mods, rope_freqs=rope))
                 if i == end - 1:
                     logging.info("H3 Mask Acceleration: completed blocks [%d,%d), packed rows %d/%d",
                                  first, end, len(result["img"]), len(full))
-                    result["img"] = full.index_copy_(0, idx, result["img"])
+                    with boundary():
+                        result["img"] = full.index_copy_(0, idx, result["img"])
                 return result
             finally:
                 if i == end - 1:
@@ -216,7 +229,9 @@ class H3MaskAcceleration:
         if any(("double_block", i) in existing for i in range(first, end)):
             raise ValueError("其他节点已替换 H3 中间层，请先关闭 VSA 等冲突补丁")
         patched = model.clone()
-        patched.add_wrapper_with_key(WrappersMP.APPLY_MODEL, "h3_mask_dynamic", dynamic_token_forward)
+        logging.info("H3 Mask Acceleration: compiler mode %s", "compatibility" if legacy else "scoped")
+        if legacy:
+            patched.add_wrapper_with_key(WrappersMP.APPLY_MODEL, "h3_mask_dynamic", dynamic_token_forward)
         if mask is None:
             patched.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, "h3_mask_auto", capture_mask)
         for i in range(first, end):

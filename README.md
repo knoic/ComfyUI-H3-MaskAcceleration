@@ -57,6 +57,7 @@ Text, reference and audio rows stay in the sequence. Kept rows retain their posi
 | `start_percent` / `end_percent` | 10 / 90 | Range of network depth to thin, independent of sampler steps. |
 | `full_last_steps` | 1 | Full computation at the end of a descending sigma schedule. Set 0 for single-step sampling. Requires sampler sigma metadata. |
 | `invert_mask` | false | Reverse protection if the background is white. |
+| `compiler_mode` | scoped | Pause AIMDO recording only for token selection, gather and restoration. Use compatibility if compilation fails. |
 | `mask` | empty | Optional manual override. Values above 0.01 are protected after inversion and pooling. |
 
 For manual video masks use a single image, one per latent slice, or an aligned pixel sequence matching H3's repeating 1/4/4/4/4 grouping. Ambiguous lengths use the union. To reproduce the older hard union mode, disable per-frame masking and set fade and radius to zero.
@@ -76,7 +77,7 @@ The first line counts selected **target video** rows. The second confirms that b
 - **Flickering cuffs or seams** — try margin 2 and background retention 0.5. Increase temporal radius for fast movement. Preserve the original compositing mask.
 - **Conflicting patches** — test without VSA, SLA, TokenStream or other forward replacements first. Overlapping block replacements and seamless tiling are unsupported.
 - **Slower than expected** — compare completed runs after warm-up with the same seed, mask, resolution, frames, steps and attention backend. Measure sampling and total time separately. Weight transfers, VAE work and extra indexing can outweigh savings.
-- **AIMDO** — during each patched model call the node temporarily disables the Comfy allocation compiler and restores the previous flag on exit. Weight streaming remains available. This flag is process-wide and may affect concurrent jobs.
+- **AIMDO** — Experimental scoped mode leaves the existing compiler setting unchanged during network blocks. If the pause API is missing, the node uses compatibility mode. That mode temporarily disables the process-wide compiler during each model call and restores it on exit. This may affect concurrent jobs. Weight streaming remains available. Verify on your GPU before comparing timings.
 
 ## Reproduce locally
 
